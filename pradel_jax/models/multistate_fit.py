@@ -45,9 +45,12 @@ from scipy.optimize import minimize
 
 from .multistate import (
     N_STATES,
+    N_STATES_EXTENDED,
     STATE_NEW,
     STATE_OUT,
+    STATE_OUT_LONG,
     STATE_TIER1,
+    build_extended_transition_matrices,
     build_transition_matrices,
     conditional_log_likelihood,
     forward_log_likelihood,
@@ -64,6 +67,10 @@ BEHAVIOUR = (
     "switch_up",
     "switch_down",
 )
+# The eight-state model's extra rates, as logit shifts on the base ones (0 =
+# the five-state model): a recruit's first season sitting out and ceasing, and
+# returning after only one season out. See multistate.py.
+EXPERIENCE = ("out_novice", "cease_novice", "ret_recent")
 # Initial-state logits, relative to TIER1, when the initial distribution is
 # estimated rather than fixed.
 INITIAL_PARAMETERS = ("initial_new", "initial_out")
@@ -88,6 +95,7 @@ def parameter_names(
     entry: str = "annual",
     cease_age: bool = False,
     estimate_initial: bool = True,
+    experience: bool = False,
 ) -> List[str]:
     """The free parameters, in the order the optimiser sees them.
 
@@ -112,6 +120,8 @@ def parameter_names(
     else:
         raise ValueError(f"entry must be 'constant' or 'annual', not {entry!r}")
     names += list(BEHAVIOUR)
+    if experience:
+        names += list(EXPERIENCE)
     if cease_age:
         names.append("cease_age")
     if estimate_initial:
@@ -283,12 +293,24 @@ def transition_matrices(
     for name in ("to_tier2", "switch_up", "switch_down"):
         logits[name] = params[name]
 
+    if "out_novice" in params:
+        # The eight-state model: the first-season and one-season-out rates are
+        # shifts on the base ones, so avidity and age move them alike.
+        logits["out_tier1_novice"] = logits["out_tier1"] + params["out_novice"]
+        logits["out_tier2_novice"] = logits["out_tier2"] + params["out_novice"]
+        logits["cease_novice"] = logits["cease"] + params["cease_novice"]
+        logits["ret_recent"] = logits["ret"] + params["ret_recent"]
+
     probabilities = {
         name: jnp.broadcast_to(jax.nn.sigmoid(value), shape)
         for name, value in logits.items()
     }
     probabilities["entry"] = jnp.broadcast_to(entry, shape)
     gate = jnp.broadcast_to(jnp.asarray(tier2_available), shape)
+    if "out_novice" in params:
+        return build_extended_transition_matrices(
+            mortality=mortality, tier2_available=gate, **probabilities
+        )
     return build_transition_matrices(
         mortality=mortality, tier2_available=gate, **probabilities
     )
@@ -310,6 +332,23 @@ def initial_distribution(initial_logits):
         .set(weights[1])
         .at[STATE_OUT]
         .set(weights[2])
+    )
+
+
+def extend_initial(initial):
+    """A five-state initial distribution in the eight-state layout. Hunters
+    active in the first season count as settled, and those out as out for
+    some time (OUT_LONG): how long anyone had been hunting or out before the
+    records began is not in the data, and both choices affect only the
+    first interval or two."""
+    initial = jnp.asarray(initial)
+    extended = jnp.zeros(initial.shape[:-1] + (N_STATES_EXTENDED,))
+    extended = extended.at[..., :N_STATES].set(initial)
+    return (
+        extended.at[..., STATE_OUT_LONG]
+        .set(initial[..., STATE_OUT])
+        .at[..., STATE_OUT]
+        .set(0.0)
     )
 
 
@@ -393,6 +432,7 @@ def fit(
     n_workers: int = 1,
     avidity: int = 0,
     quadrature_nodes: Union[int, Sequence[int]] = 9,
+    experience: bool = False,
 ) -> Dict:
     """Maximum-likelihood fit of the five-state model.
 
@@ -465,6 +505,7 @@ def fit(
         dict with ``estimates`` and ``std_errors`` (logit scale, by name),
         ``probabilities`` (for the intercept-type parameters),
         ``tier_contrast`` and its ``tier_contrast_se``, ``log_likelihood``,
+        ``names`` and ``covariance`` (the inverse Hessian, in ``names`` order),
         ``n_parameters``, ``n_individuals``, ``n_groups``, ``converged``,
         ``message``, ``at_boundary`` and ``start_log_likelihoods`` (every
         start tried; they should agree); ``initial`` when estimated and not
@@ -520,6 +561,7 @@ def fit(
         entry=entry,
         cease_age=ages is not None,
         estimate_initial=estimate_initial,
+        experience=experience,
     )
     if female is not None:
         scalar_names.append("cease_female")
@@ -609,16 +651,19 @@ def fit(
 
     def initial_weights(params):
         if not estimate_initial:
-            return jnp.broadcast_to(fixed_initial, (n_groups, N_STATES))
-        base = jnp.stack([params[k] for k in INITIAL_PARAMETERS])
-        if "initial" not in age_effects:
-            return jnp.broadcast_to(initial_distribution(base), (n_groups, N_STATES))
-        first = band_j[:, 0, :]
-        shifts = jnp.stack(
-            [first @ params["initial_new_age"], first @ params["initial_out_age"]],
-            axis=-1,
-        )
-        return jax.vmap(lambda shift: initial_distribution(base + shift))(shifts)
+            weights = jnp.broadcast_to(fixed_initial, (n_groups, N_STATES))
+        elif "initial" not in age_effects:
+            base = jnp.stack([params[k] for k in INITIAL_PARAMETERS])
+            weights = jnp.broadcast_to(initial_distribution(base), (n_groups, N_STATES))
+        else:
+            base = jnp.stack([params[k] for k in INITIAL_PARAMETERS])
+            first = band_j[:, 0, :]
+            shifts = jnp.stack(
+                [first @ params["initial_new_age"], first @ params["initial_out_age"]],
+                axis=-1,
+            )
+            weights = jax.vmap(lambda shift: initial_distribution(base + shift))(shifts)
+        return extend_initial(weights) if experience else weights
 
     def class_matrices(params, shift):
         shifted = dict(params)
@@ -716,6 +761,7 @@ def fit(
                 reference_band=reference_band,
                 age_effects=age_effects,
                 female=female,
+                experience=experience,
             )["estimates"]
             timings["base_fit"] = time.time() - t0
         missing = [n for n in names[:n_structural] if n not in base_estimates]
@@ -733,7 +779,8 @@ def fit(
     else:
         cold = np.full(len(names), -1.5)
         cold[n_scalar:] = 0.0
-        for name in ("cease_age", "cease_female"):
+        # Slopes and shifts start at no effect.
+        for name in ("cease_age", "cease_female") + EXPERIENCE:
             if name in scalar_names:
                 cold[scalar_names.index(name)] = 0.0
         starts.append(cold)
@@ -750,6 +797,7 @@ def fit(
                 initial=initial,
                 entry=entry,
                 ages=ages,
+                experience=experience,
             )
             timings["base_fit"] = time.time() - t0
             staged = np.zeros(len(names))
@@ -789,11 +837,17 @@ def fit(
     out = {
         "estimates": estimates,
         "std_errors": dict(zip(names, std_errors.tolist())),
+        # The whole matrix, not only its diagonal: any quantity built from
+        # several parameters (a growth rate, seasons per recruit) needs the
+        # covariances between them. Rows and columns follow ``names``; NaN for
+        # boundary and not-estimable parameters.
+        "names": list(names),
+        "covariance": covariance,
         "probabilities": {
             name: float(jax.nn.sigmoid(estimates[name]))
             for name in scalar_names
             if name not in INITIAL_PARAMETERS
-            and name not in ("cease_age", "cease_female")
+            and name not in ("cease_age", "cease_female") + EXPERIENCE
         },
         "tier_contrast": float(result.x[i2] - result.x[i1]),
         "tier_contrast_se": float(np.sqrt(max(contrast_variance, 0.0))),

@@ -69,6 +69,43 @@ EMISSION = jnp.array(
     dtype=jnp.float64,
 )
 
+# The extended model (``experience`` in multistate_fit) adds three states, at
+# the end so the five above keep their indices:
+#
+#     5  TIER1_NEW  a recruit's first season, Tier I   -- observed as Tier I
+#     6  TIER2_NEW  a recruit's first season, Tier II  -- observed as Tier II
+#     7  OUT_LONG   out two or more seasons; OUT is then "out this season,
+#                   active the last"                   -- not observed
+#
+# New hunters churn faster than settled ones, and a hunter out one season comes
+# back more readily than one out for years. The five-state model gives every
+# active hunter one set of rates and every lapsed hunter one return rate, and
+# its one-step-ahead predictions on the NE and SD data missed in exactly those
+# two ways. With the extra rates equal to the base ones the new states behave
+# as the old (TIER1_NEW as TIER1, OUT_LONG as OUT), and the likelihood is the
+# five-state one exactly.
+STATE_TIER1_NEW = 5
+STATE_TIER2_NEW = 6
+STATE_OUT_LONG = 7
+N_STATES_EXTENDED = 8
+EMISSION_EXTENDED = jnp.array(
+    [
+        [1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0],
+        [0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+    ],
+    dtype=jnp.float64,
+)
+
+
+def emission_for(n_states: int) -> jnp.ndarray:
+    """The emission mask for a model with ``n_states`` states (5 or 8)."""
+    if n_states == N_STATES:
+        return EMISSION
+    if n_states == N_STATES_EXTENDED:
+        return EMISSION_EXTENDED
+    raise ValueError(f"no emission mask for {n_states} states")
+
 
 def _rescale(vector):
     """Normalise a probability vector, returning (normalised, log of the mass).
@@ -129,7 +166,8 @@ def forward_log_likelihood(
         log P(observations). Not conditioned on the hunter ever being seen; see
         :func:`log_prob_ever_observed` for the conditioning term.
     """
-    alpha, log_likelihood = _rescale(initial * EMISSION[observations[0]])
+    emission = emission_for(initial.shape[-1])
+    alpha, log_likelihood = _rescale(initial * emission[observations[0]])
 
     def step(carry, t):
         alpha_prev, running = carry
@@ -137,7 +175,7 @@ def forward_log_likelihood(
         # vector-matrix product, then the mask knocks out states the next
         # observation rules out.
         propagated = alpha_prev @ transitions[t - 1]
-        masked, log_mass = _rescale(propagated * EMISSION[observations[t]])
+        masked, log_mass = _rescale(propagated * emission[observations[t]])
         return (masked, running + log_mass), None
 
     n_occasions = observations.shape[0]
@@ -157,7 +195,7 @@ def log_prob_ever_observed(transitions: jnp.ndarray, initial: jnp.ndarray) -> fl
     forbidding TIER1 and TIER2 at every occasion, and what survives is the
     probability of never being recorded.
     """
-    never_seen = EMISSION[OBS_NONE]
+    never_seen = emission_for(initial.shape[-1])[OBS_NONE]
 
     alpha, log_never = _rescale(initial * never_seen)
 
@@ -313,4 +351,76 @@ def build_transition_matrices(
         to_tier2=to_tier2 * gate,
         switch_up=switch_up * gate,
         switch_down=switch_down * gate,
+    )
+
+
+def build_extended_transition_matrices(
+    mortality: jnp.ndarray,
+    tier2_available: jnp.ndarray,
+    entry: jnp.ndarray,
+    out_tier1: jnp.ndarray,
+    out_tier2: jnp.ndarray,
+    out_tier1_novice: jnp.ndarray,
+    out_tier2_novice: jnp.ndarray,
+    ret: jnp.ndarray,
+    ret_recent: jnp.ndarray,
+    cease: jnp.ndarray,
+    cease_novice: jnp.ndarray,
+    to_tier2: jnp.ndarray,
+    switch_up: jnp.ndarray,
+    switch_down: jnp.ndarray,
+) -> jnp.ndarray:
+    """Eight-state transition matrices: the five-state rows plus a recruit's
+    first season and a second, longer spell out (see the state list above).
+
+    The steps are the five-state ones -- die, cease, sit out, switch tier --
+    with three rates that differ by state: a first-season hunter sits out
+    with ``out_tier*_novice`` and ceases with ``cease_novice``; a hunter out
+    one season returns with ``ret_recent``, one out longer with ``ret``.
+    Recruits enter first-season states; everyone moves on to the settled
+    states after one season; returners come back settled.
+    """
+    gate = tier2_available
+    to_tier2, switch_up, switch_down = to_tier2 * gate, switch_up * gate, switch_down * gate
+    zero = jnp.zeros_like(mortality)
+    alive = 1.0 - mortality
+
+    def leave(c):
+        return mortality + alive * c, alive * (1.0 - c)
+
+    gone, staying = leave(cease)
+    gone_novice, staying_novice = leave(cease_novice)
+
+    def row(new=zero, tier1=zero, tier2=zero, out=zero, gone_=zero,
+            tier1_new=zero, tier2_new=zero, out_long=zero):
+        return jnp.stack(
+            [new, tier1, tier2, out, gone_, tier1_new, tier2_new, out_long], axis=-1
+        )
+
+    def active_row(stay, out_rate, gone_rate, tier1_share):
+        # From an active state: sit out (into OUT), leave for good, or stay
+        # active, at Tier I with ``tier1_share`` and Tier II otherwise.
+        active = stay * (1.0 - out_rate)
+        return row(tier1=active * tier1_share, tier2=active * (1.0 - tier1_share),
+                   out=stay * out_rate, gone_=gone_rate)
+
+    row_new = row(new=alive * (1.0 - entry), gone_=mortality,
+                  tier1_new=alive * entry * (1.0 - to_tier2),
+                  tier2_new=alive * entry * to_tier2)
+    row_tier1 = active_row(staying, out_tier1, gone, 1.0 - switch_up)
+    row_tier2 = active_row(staying, out_tier2, gone, switch_down)
+    row_tier1_new = active_row(staying_novice, out_tier1_novice, gone_novice, 1.0 - switch_up)
+    row_tier2_new = active_row(staying_novice, out_tier2_novice, gone_novice, switch_down)
+
+    def out_row(rate):
+        return row(tier1=staying * rate * (1.0 - to_tier2), tier2=staying * rate * to_tier2,
+                   out_long=staying * (1.0 - rate), gone_=gone)
+
+    row_out = out_row(ret_recent)
+    row_out_long = out_row(ret)
+    row_gone = row(gone_=jnp.ones_like(mortality))
+    return jnp.stack(
+        [row_new, row_tier1, row_tier2, row_out, row_gone,
+         row_tier1_new, row_tier2_new, row_out_long],
+        axis=-2,
     )
