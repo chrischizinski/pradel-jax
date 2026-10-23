@@ -39,6 +39,7 @@ from .multistate_fit import (
     extend_initial,
     group_records,
     initial_distribution,
+    tenure_indicators,
     transition_matrices,
 )
 from .multistate_projection import avidity_grid, avidity_loadings, structural_parameters
@@ -187,6 +188,11 @@ def summaries(
     mortality = jnp.asarray(prepared["mortality"])
     band = None if prepared["band"] is None else jnp.asarray(prepared["band"])
     female = None if prepared["female"] is None else jnp.asarray(prepared["female"])
+    tenure = (
+        jnp.asarray(tenure_indicators(prepared["observations"]))
+        if "out_tenure_2" in estimates
+        else None
+    )
     pi = _initial(estimates, band_labels, reference_band, prepared["band"])
     n_states = pi.shape[-1]
     pi = jnp.broadcast_to(pi, (obs.shape[0], n_states))
@@ -198,21 +204,25 @@ def summaries(
         shifts = jnp.zeros((1, len(CLASS_PROCESSES)))
     log_w = jnp.log(jnp.asarray(weights))
 
-    def matrices_for(shift):
+    def matrices_for(shift, record=True):
         named = dict(zip(CLASS_PROCESSES, shift))
         shifted = dict(params)
         for name in ("out_tier1", "out_tier1_post", "out_tier2"):
             shifted[name] = params[name] + named["out"]
         for name in ("ret", "to_tier2", "switch_up", "switch_down"):
             shifted[name] = params[name] + named[name]
+        # No record, no tenure: the probability of being seen is about a
+        # hunter with no first record (see multistate_fit.fit).
         return transition_matrices(
-            shifted, mortality, tier2_available, comparison_era, band=band, female=female
+            shifted, mortality, tier2_available, comparison_era, band=band, female=female,
+            tenure=tenure if record else None,
         )
 
     def first_pass(shift):
         m = matrices_for(shift)
         log_h, _, _, running = jax.vmap(_forward_backward)(obs, m, pi)
-        never = jax.vmap(_forward_backward)(jnp.zeros_like(obs), m, pi)[0]
+        unseen = m if tenure is None else matrices_for(shift, record=False)
+        never = jax.vmap(_forward_backward)(jnp.zeros_like(obs), unseen, pi)[0]
         return log_h, jnp.log(-jnp.expm1(jnp.minimum(never, -1e-12))), running
 
     # (M, G) and (M, G, T)

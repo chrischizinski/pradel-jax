@@ -133,6 +133,7 @@ def seasons_per_recruit(
     n_bands: int,
     shift: Optional[jnp.ndarray] = None,
     horizon_age: int = 110,
+    year_interval: Optional[int] = None,
 ) -> jnp.ndarray:
     """Expected seasons in Tier I, Tier II and sitting out for one recruit.
 
@@ -150,6 +151,10 @@ def seasons_per_recruit(
         shift: (len(CLASS_PROCESSES),) avidity shift on the logits, or None.
         horizon_age: where the career is cut off. By 110 survival is
             negligible.
+        year_interval: with calendar-year effects (on returning, on sitting
+            out), whose year's rates the whole career uses: an interval index,
+            default the last (current conditions). A projection has no
+            calendar of its own, so this is a choice, stated with the result.
 
     Returns:
         (3,) expected seasons: tier1, tier2, out.
@@ -164,8 +169,22 @@ def seasons_per_recruit(
     # Entry moves only NEW, which a recruit has already left; a constant
     # placeholder stands in for the fit's per-year rates, which would not
     # cover these years anyway.
-    shifted = {k: v for k, v in params.items() if not k.startswith("entry_")}
+    shifted = {
+        k: v
+        for k, v in params.items()
+        if not k.startswith(("entry_", "ret_year_", "out_year_"))
+    }
     shifted["entry"] = 0.0
+    years = sorted(
+        int(k.split("_")[-1]) for k in params if k.startswith(("ret_year_", "out_year_"))
+    )
+    if years:
+        chosen = years[-1] if year_interval is None else year_interval
+        if f"ret_year_{chosen}" in params:
+            shifted["ret"] = params["ret"] + params[f"ret_year_{chosen}"]
+        if f"out_year_{chosen}" in params:
+            for name in ("out_tier1", "out_tier1_post", "out_tier2"):
+                shifted[name] = params[name] + params[f"out_year_{chosen}"]
     if shift is not None:
         named = dict(zip(CLASS_PROCESSES, shift))
         for name in ("out_tier1", "out_tier1_post", "out_tier2"):
@@ -173,11 +192,19 @@ def seasons_per_recruit(
         for name in ("ret", "to_tier2", "switch_up", "switch_down"):
             shifted[name] = params[name] + named[name]
     ones = np.ones(n_steps)
+    # A recruit's second and third seasons are steps 1 and 2 after entry.
+    tenure = None
+    if "out_tenure_2" in params:
+        step = np.arange(n_steps)
+        tenure = jnp.asarray(
+            np.stack([step == 1, step == 2], axis=-1).astype(np.float64)[None]
+        )
     matrices = transition_matrices(
         shifted,
         mortality,
         ones,
         ones,
+        tenure=tenure,
         band=jnp.asarray(one_hot),
         female=(
             jnp.full((1, n_steps), 1.0 if female else 0.0)

@@ -71,6 +71,29 @@ BEHAVIOUR = (
 # the five-state model): a recruit's first season sitting out and ceasing, and
 # returning after only one season out. See multistate.py.
 EXPERIENCE = ("out_novice", "cease_novice", "ret_recent")
+# Experience past the first season, from the record: shifts on sitting out and
+# ceasing in a recruit's second and third seasons, relative to the fourth on.
+# The eight-state fit still over-predicted recruits' staying by 15-30% in
+# those seasons, fading by the fourth. See tenure_indicators.
+TENURE = ("out_tenure_2", "out_tenure_3", "cease_tenure_2", "cease_tenure_3")
+# Calendar effects on returning: one shift per interval from the third on,
+# relative to the first two pooled. Returns over the first interval come only
+# from hunters out before the records began, whose initial weight is not
+# estimable, so it cannot stand alone as the reference.
+RET_YEAR_FROM = 2
+
+
+def out_year_intervals(comparison_era) -> List[int]:
+    """Intervals that get a calendar shift on sitting out: all but the first of
+    each era. Sitting out in Tier I already has one rate before Tier II and
+    one after (out_tier1, out_tier1_post), so a shift in every interval would
+    duplicate that split; each era keeps its first interval as reference. The
+    shifts move both tiers alike, so the tier contrast is unchanged in kind.
+    Added because NE 2023 is a real dip in registrations and 2024 a rebound
+    (one-season gaps in 2023 were no more common than in other years)."""
+    era = np.asarray(comparison_era) > 0
+    firsts = {0, int(np.argmax(era))} if era.any() else {0}
+    return [t for t in range(len(era)) if t not in firsts]
 # Initial-state logits, relative to TIER1, when the initial distribution is
 # estimated rather than fixed.
 INITIAL_PARAMETERS = ("initial_new", "initial_out")
@@ -96,6 +119,9 @@ def parameter_names(
     cease_age: bool = False,
     estimate_initial: bool = True,
     experience: bool = False,
+    tenure: bool = False,
+    ret_year: bool = False,
+    out_year: Sequence[int] = (),
 ) -> List[str]:
     """The free parameters, in the order the optimiser sees them.
 
@@ -122,6 +148,11 @@ def parameter_names(
     names += list(BEHAVIOUR)
     if experience:
         names += list(EXPERIENCE)
+    if tenure:
+        names += list(TENURE)
+    if ret_year:
+        names += [f"ret_year_{t}" for t in range(RET_YEAR_FROM, n_intervals)]
+    names += [f"out_year_{t}" for t in out_year]
     if cease_age:
         names.append("cease_age")
     if estimate_initial:
@@ -246,6 +277,7 @@ def transition_matrices(
     age_z=None,
     band=None,
     female=None,
+    tenure=None,
 ):
     """Named logit parameters -> (n, n_intervals, N_STATES, N_STATES) matrices.
 
@@ -254,7 +286,10 @@ def transition_matrices(
     ``cease_age`` with ``age_z`` (standardised age, shaped like
     ``mortality``); ``<process>_age`` vectors with ``band``, a one-hot
     (n, n_intervals, n_bands - 1) matrix with the reference band dropped;
-    ``cease_female`` with ``female``, shaped like ``mortality``.
+    ``cease_female`` with ``female``, shaped like ``mortality``;
+    :data:`TENURE` shifts with ``tenure`` from :func:`tenure_indicators`;
+    ``ret_year_<t>`` shifts on returning over interval t, ``out_year_<t>``
+    on sitting out (see :func:`out_year_intervals`).
     """
     shape = mortality.shape
     n_intervals = shape[-1]
@@ -278,16 +313,41 @@ def transition_matrices(
         last = jnp.arange(n_intervals) == n_intervals - 1
         entry = jnp.where(last, 1.0, jax.nn.sigmoid(entry_logit))
 
+    def tenured(process):
+        if tenure is None or f"{process}_tenure_2" not in params:
+            return 0.0
+        return tenure @ jnp.stack(
+            [params[f"{process}_tenure_2"], params[f"{process}_tenure_3"]]
+        )
+
+    ret_year = 0.0
+    if f"ret_year_{RET_YEAR_FROM}" in params:
+        ret_year = jnp.concatenate(
+            [
+                jnp.zeros(RET_YEAR_FROM),
+                jnp.stack(
+                    [params[f"ret_year_{t}"] for t in range(RET_YEAR_FROM, n_intervals)]
+                ),
+            ]
+        )
+
+    out_year = 0.0
+    if any(k.startswith("out_year_") for k in params):
+        out_year = jnp.stack(
+            [jnp.asarray(params.get(f"out_year_{t}", 0.0)) for t in range(n_intervals)]
+        )
+
     era = jnp.broadcast_to(jnp.asarray(comparison_era) > 0, shape)
-    out_shift = banded("out")
+    out_shift = banded("out") + tenured("out") + out_year
     logits = {
         "out_tier1": jnp.where(era, params["out_tier1_post"], params["out_tier1"])
         + out_shift,
         "out_tier2": params["out_tier2"] + out_shift,
-        "ret": params["ret"] + banded("ret"),
+        "ret": params["ret"] + banded("ret") + ret_year,
         "cease": params["cease"]
         + (0.0 if age_z is None else params["cease_age"] * age_z)
         + banded("cease")
+        + tenured("cease")
         + (0.0 if female is None else params["cease_female"] * female),
     }
     for name in ("to_tier2", "switch_up", "switch_down"):
@@ -332,6 +392,30 @@ def initial_distribution(initial_logits):
         .set(weights[1])
         .at[STATE_OUT]
         .set(weights[2])
+    )
+
+
+def tenure_indicators(observations: np.ndarray) -> np.ndarray:
+    """(n, T - 1, 2) indicators: over interval t, is the hunter in the second
+    or the third season since their first record?
+
+    Read from the record, not a state: a recruit's first record is their
+    entry. Zero before the first record (nothing to shift: NEW moves only by
+    entry), in the first season (the first-season states have their own
+    rates), from the fourth season on (the reference), and throughout for
+    hunters first recorded in the first season, whose time hunting before the
+    records began is unknown and who are taken as settled. A first record
+    that was really a return from a lapse before the records began is taken
+    as a recruit's; the eight-state fit puts most first records from the third
+    season on as new.
+    """
+    observations = np.asarray(observations)
+    n, n_occasions = observations.shape
+    first = np.argmax(observations > 0, axis=1)
+    since = np.arange(n_occasions - 1)[None, :] - first[:, None]
+    later = (first > 0)[:, None]
+    return np.stack([(since == 1) & later, (since == 2) & later], axis=-1).astype(
+        np.float64
     )
 
 
@@ -433,6 +517,9 @@ def fit(
     avidity: int = 0,
     quadrature_nodes: Union[int, Sequence[int]] = 9,
     experience: bool = False,
+    tenure: bool = False,
+    ret_year: bool = False,
+    out_year: bool = False,
 ) -> Dict:
     """Maximum-likelihood fit of the five-state model.
 
@@ -552,6 +639,8 @@ def fit(
         one_hot = np.eye(n_bands)[next(pieces).astype(int)]
         band_j = jnp.asarray(np.delete(one_hot, reference_band, axis=-1))
     female_j = jnp.asarray(next(pieces)) if female is not None else None
+    # A function of the record alone, so the same for every hunter in a group.
+    tenure_j = jnp.asarray(tenure_indicators(grouped[0])) if tenure else None
     counts_j = jnp.asarray(grouped[-1])
     n_groups = len(grouped[-1])
 
@@ -562,6 +651,9 @@ def fit(
         cease_age=ages is not None,
         estimate_initial=estimate_initial,
         experience=experience,
+        tenure=tenure,
+        ret_year=ret_year,
+        out_year=out_year_intervals(comparison_era) if out_year else (),
     )
     if female is not None:
         scalar_names.append("cease_female")
@@ -665,7 +757,13 @@ def fit(
             weights = jax.vmap(lambda shift: initial_distribution(base + shift))(shifts)
         return extend_initial(weights) if experience else weights
 
-    def class_matrices(params, shift):
+    def class_matrices(params, shift, record=True):
+        """``record=False`` builds the matrices for a hunter with no record,
+        as the probability of being seen needs: no first record, so no
+        tenure. Tenure comes from the hunter's own record; using it there let
+        a large tenure shift on ceasing lower that probability and inflate the
+        likelihood (in simulation, a fit started at the truth ran off to
+        cease_tenure ~3 against a true 0.9)."""
         shifted = dict(params)
         for name in ("out_tier1", "out_tier1_post", "out_tier2"):
             shifted[name] = params[name] + shift["out"]
@@ -679,6 +777,7 @@ def fit(
             age_z=age_z_j,
             band=band_j,
             female=female_j,
+            tenure=tenure_j if record else None,
         )
 
     width = len(CLASS_PROCESSES) + 1
@@ -709,16 +808,28 @@ def fit(
         params = unpack(x)
         pi = initial_weights(params)
         if not mixture:
-            matrices = class_matrices(params, dict.fromkeys(CLASS_PROCESSES, 0.0))
-            per_group = jax.vmap(conditional_log_likelihood)(obs_j, matrices, pi)
+            none = dict.fromkeys(CLASS_PROCESSES, 0.0)
+            matrices = class_matrices(params, none)
+            if tenure_j is None:
+                per_group = jax.vmap(conditional_log_likelihood)(obs_j, matrices, pi)
+            else:
+                per_group = jax.vmap(forward_log_likelihood)(
+                    obs_j, matrices, pi
+                ) - jax.vmap(log_prob_ever_observed)(
+                    class_matrices(params, none, record=False), pi
+                )
             return -jnp.sum(counts_j * per_group)
         log_weights, shifts = mixture_components(x)
 
         def component(shift):
-            matrices = class_matrices(params, dict(zip(CLASS_PROCESSES, shift)))
+            named = dict(zip(CLASS_PROCESSES, shift))
+            matrices = class_matrices(params, named)
+            unseen = matrices if tenure_j is None else class_matrices(
+                params, named, record=False
+            )
             return (
                 jax.vmap(forward_log_likelihood)(obs_j, matrices, pi),
-                jax.vmap(log_prob_ever_observed)(matrices, pi),
+                jax.vmap(log_prob_ever_observed)(unseen, pi),
             )
 
         # One component at a time, and recomputed in the backward pass rather
@@ -762,6 +873,9 @@ def fit(
                 age_effects=age_effects,
                 female=female,
                 experience=experience,
+                tenure=tenure,
+                ret_year=ret_year,
+                out_year=out_year,
             )["estimates"]
             timings["base_fit"] = time.time() - t0
         missing = [n for n in names[:n_structural] if n not in base_estimates]
@@ -780,9 +894,11 @@ def fit(
         cold = np.full(len(names), -1.5)
         cold[n_scalar:] = 0.0
         # Slopes and shifts start at no effect.
-        for name in ("cease_age", "cease_female") + EXPERIENCE:
-            if name in scalar_names:
-                cold[scalar_names.index(name)] = 0.0
+        for i, name in enumerate(scalar_names):
+            if name in ("cease_age", "cease_female") + EXPERIENCE + TENURE or (
+                name.startswith(("ret_year_", "out_year_"))
+            ):
+                cold[i] = 0.0
         starts.append(cold)
         if age_effects or female is not None:
             # Staged start: the same model without the age and sex effects,
@@ -798,6 +914,9 @@ def fit(
                 entry=entry,
                 ages=ages,
                 experience=experience,
+                tenure=tenure,
+                ret_year=ret_year,
+                out_year=out_year,
             )
             timings["base_fit"] = time.time() - t0
             staged = np.zeros(len(names))
@@ -847,7 +966,8 @@ def fit(
             name: float(jax.nn.sigmoid(estimates[name]))
             for name in scalar_names
             if name not in INITIAL_PARAMETERS
-            and name not in ("cease_age", "cease_female") + EXPERIENCE
+            and name not in ("cease_age", "cease_female") + EXPERIENCE + TENURE
+            and not name.startswith(("ret_year_", "out_year_"))
         },
         "tier_contrast": float(result.x[i2] - result.x[i1]),
         "tier_contrast_se": float(np.sqrt(max(contrast_variance, 0.0))),
