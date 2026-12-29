@@ -186,11 +186,12 @@ def seasons_per_recruit(
             for name in ("out_tier1", "out_tier1_post", "out_tier2"):
                 shifted[name] = params[name] + params[f"out_year_{chosen}"]
     if shift is not None:
+        # On top of the year's shift, not in place of it: add to ``shifted``.
         named = dict(zip(CLASS_PROCESSES, shift))
         for name in ("out_tier1", "out_tier1_post", "out_tier2"):
-            shifted[name] = params[name] + named["out"]
+            shifted[name] = shifted[name] + named["out"]
         for name in ("ret", "to_tier2", "switch_up", "switch_down"):
-            shifted[name] = params[name] + named[name]
+            shifted[name] = shifted[name] + named[name]
     ones = np.ones(n_steps)
     # A recruit's second and third seasons are steps 1 and 2 after entry.
     tenure = None

@@ -163,3 +163,21 @@ def test_the_outcome_grid_has_converged():
         for q in (41, 81)
     )
     assert np.allclose(coarse, fine, rtol=1e-6)
+
+
+def test_avidity_does_not_drop_the_calendar_year_shift():
+    """A year's rates apply at every avidity. The avidity shift once
+    overwrote the year's shift instead of adding to it, so a projection under
+    2024-25 conditions silently used the reference year's: 7.7 active seasons
+    per Nebraska recruit where the fit implied 5.4."""
+    estimates = dict(BASE, ret_year_8=-0.7, out_year_8=0.2)
+    settings = dict(
+        entry_age=30, female=False, qx=np.full(101, 0.01), age_breaks=BREAKS,
+        reference_band=REFERENCE, n_bands=len(LABELS), year_interval=8,
+    )
+    params = P.structural_parameters(estimates, LABELS, REFERENCE)
+    zero = jnp.zeros(len(F.CLASS_PROCESSES))
+    assert np.allclose(
+        np.asarray(P.seasons_per_recruit(params, shift=zero, **settings)),
+        np.asarray(P.seasons_per_recruit(params, **settings)),
+    )
