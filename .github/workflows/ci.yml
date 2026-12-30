@@ -23,8 +23,14 @@ jobs:
         include:
           - name: multistate-experience
             tests: tests/unit/test_multistate_experience.py
-          - name: multistate-fit
-            tests: tests/unit/test_multistate_fit.py
+          # test_multistate_fit.py is split by the data its tests share; the
+          # last part is everything the first two leave.
+          - name: multistate-fit-avidity
+            tests: tests/unit/test_multistate_fit.py -k "avidity or quadrature or warm_start or node_count"
+          - name: multistate-fit-bands-classes
+            tests: tests/unit/test_multistate_fit.py -k "(age_band or every_start or one_class or two_classes) and not (avidity or quadrature or warm_start or node_count)"
+          - name: multistate-fit-rest
+            tests: tests/unit/test_multistate_fit.py -k "not (avidity or quadrature or warm_start or node_count or age_band or every_start or one_class or two_classes)"
           - name: multistate-growth
             tests: tests/unit/test_multistate_growth.py
           - name: multistate-projection
