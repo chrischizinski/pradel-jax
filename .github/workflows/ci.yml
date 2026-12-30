@@ -13,6 +13,38 @@ jobs:
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    # The multistate tests fit models and are too slow to share one job. Each
+    # slow file has its own; "unit-other" takes every remaining unit test, so a
+    # new file is never skipped. A file given its own job must also be ignored
+    # there.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: multistate-experience
+            tests: tests/unit/test_multistate_experience.py
+          - name: multistate-fit
+            tests: tests/unit/test_multistate_fit.py
+          - name: multistate-growth
+            tests: tests/unit/test_multistate_growth.py
+          - name: multistate-projection
+            tests: tests/unit/test_multistate_projection.py
+          - name: multistate-recovery
+            tests: tests/unit/test_multistate_recovery.py
+          - name: multistate-tenure
+            tests: tests/unit/test_multistate_tenure.py
+          - name: unit-other
+            tests: >-
+              tests/unit/
+              --ignore=tests/unit/test_multistate_experience.py
+              --ignore=tests/unit/test_multistate_fit.py
+              --ignore=tests/unit/test_multistate_growth.py
+              --ignore=tests/unit/test_multistate_projection.py
+              --ignore=tests/unit/test_multistate_recovery.py
+              --ignore=tests/unit/test_multistate_tenure.py
+          - name: integration
+            tests: tests/integration/
+    name: test (${{ matrix.name }})
 
     steps:
     - name: Checkout code
@@ -38,21 +70,17 @@ jobs:
         if [ -f requirements-dev.txt ]; then pip install -r requirements-dev.txt; fi
         pip install -e .
 
-    - name: Run unit tests
+    - name: Run tests
       run: |
-        python -m pytest tests/unit/ -v --tb=short --cov=pradel_jax --cov-report=xml
-
-    - name: Run integration tests
-      run: |
-        python -m pytest tests/integration/ -v --tb=short
+        python -m pytest ${{ matrix.tests }} -v --tb=short --durations=10 --cov=pradel_jax --cov-report=xml
 
     - name: Upload coverage to Codecov
       uses: codecov/codecov-action@v4
       continue-on-error: true  # no CODECOV_TOKEN configured for this repo yet
       with:
         file: ./coverage.xml
-        flags: unittests
-        name: codecov-umbrella
+        flags: ${{ matrix.name == 'integration' && 'integration' || 'unittests' }}
+        name: codecov-${{ matrix.name }}
 
   quick-performance:
     runs-on: ubuntu-latest
