@@ -211,6 +211,34 @@ def test_annual_entry_contains_the_constant_model(fits):
     assert annual["tier_contrast"] == pytest.approx(constant["tier_contrast"], abs=0.01)
 
 
+def test_the_covariance_is_returned_and_carries_the_cross_terms(fits):
+    """Growth rates and seasons per recruit combine several parameters, so
+    their uncertainty needs the covariances between them, not only the
+    standard errors. The returned matrix must be the one the standard errors
+    came from, and its cross terms must be the ones the tier contrast's
+    standard error used: rebuilding that SE from the matrix has to agree."""
+    fit = fits["annual"]
+    names, covariance = fit["names"], np.asarray(fit["covariance"])
+    assert covariance.shape == (len(names), len(names))
+    assert np.allclose(covariance, covariance.T, equal_nan=True)
+    se = np.array([fit["std_errors"][name] for name in names])
+    # NaN in both for boundary and not-estimable parameters.
+    assert np.allclose(np.sqrt(np.diag(covariance)), se, equal_nan=True)
+    # Over the two parameters only: a NaN row elsewhere (0 * NaN) would
+    # poison the full quadratic form.
+    pair = [names.index("out_tier2"), names.index("out_tier1_post")]
+    block = covariance[np.ix_(pair, pair)]
+    contrast = np.array([1.0, -1.0])
+    assert np.sqrt(contrast @ block @ contrast) == pytest.approx(
+        fit["tier_contrast_se"], rel=1e-9
+    )
+    # Ignoring the cross terms gives a different answer, so the check above
+    # could fail.
+    assert np.sqrt(np.trace(block)) != pytest.approx(
+        fit["tier_contrast_se"], rel=1e-3
+    )
+
+
 # --------------------------------------------------------------------------
 # (A) Steady recruitment: why entry is annual
 # --------------------------------------------------------------------------
